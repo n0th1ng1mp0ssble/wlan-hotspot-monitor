@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller äº§ç‰©ï¼ˆç”¨ tools/build_exe.py ç”Ÿæˆï¼Œä¸è¿›ä»“åº“ï¼‰
+build/
+build2/
+dist/
+release/
+*.spec
+
+# è¿è¡Œæ—¶äº§ç‰©
+crash.log
+settings.json
+*.log
+
+# ç¼–è¾‘å™¨
+.vscode/
+.idea/
+*.swp
+
+# ç³»ç»Ÿ
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ´óÌå»ıÔ­Ê¼Êı¾İ£¨ÓÃ tools/gen_oui.py Éú³É oui.csv.gz£©
+tools/manuf.txt
