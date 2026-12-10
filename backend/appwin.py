@@ -244,18 +244,24 @@ class App:
         ttk.Checkbutton(bar, text="降序", variable=self.var_sort_desc,
                         command=self.refresh_view).pack(side="left", padx=4)
         ttk.Button(bar, text="手动刷新", command=self.refresh_view).pack(side="left", padx=4)
+        ttk.Button(bar, text="自适应列宽", command=self._fit_dev_widths).pack(
+            side="left", padx=(0, 4))
         self.lbl_count = ttk.Label(bar, text="", foreground="#777")
         self.lbl_count.pack(side="left", padx=6)
 
         cols = ("ip", "model", "mac", "what", "down", "up", "total", "limit")
         self.tv_dev = ttk.Treeview(left, columns=cols, show="headings", height=5,
                                    selectmode="browse")
-        for c, w, t in zip(cols, (86, 88, 90, 92, 64, 64, 66, 50),
+        self._dev_widths = {}
+        for c, w, t in zip(cols, (96, 100, 104, 110, 84, 84, 88, 62),
                            ("IP", "设备", "MAC", "最近在干什么",
                             "↓下载", "↑上传", "累计", "限速")):
             self.tv_dev.heading(c, text=t, command=lambda cc=c: self._sort_by(cc))
-            self.tv_dev.column(c, width=w, minwidth=50, stretch=(c == "what"),
+            # 全部固定宽度、最小 36，保证每列都能被拖动
+            self.tv_dev.column(c, width=w, minwidth=36, stretch=False,
                                anchor="w" if c in ("model", "what") else "center")
+            self._dev_widths[c] = w
+
         sb = ttk.Scrollbar(left, orient="vertical", command=self.tv_dev.yview)
         hsb = ttk.Scrollbar(left, orient="horizontal", command=self.tv_dev.xview)
         self.tv_dev.configure(yscrollcommand=sb.set, xscrollcommand=hsb.set)
@@ -370,13 +376,41 @@ class App:
         self.refresh_view()
 
     def _remember_col_widths(self, event=None):
+        """记住用户拖动后的列宽（表头分隔线拖动会触发）。"""
+        if getattr(self, "_dev_widths", None) is None:
+            self._dev_widths = {}
+        for c in self.tv_dev["columns"]:
+            try:
+                self._dev_widths[c] = int(self.tv_dev.column(c, "width"))
+            except Exception:
+                pass
+
+    def _apply_dev_widths(self):
+        """把记住的列宽重新套用（防止 Tk 把固定列压缩）。"""
+        for c, w in (getattr(self, "_dev_widths", None) or {}).items():
+            try:
+                cur = int(self.tv_dev.column(c, "width"))
+            except Exception:
+                continue
+            if cur != w:
+                self.tv_dev.column(c, width=w)
+
+    def _fit_dev_widths(self):
+        """按内容把列宽铺满可用宽度。"""
         try:
-            region = self.tv_dev.identify_region(event.x, event.y) if event else ""
+            total_w = self.tv_dev.winfo_width() - 4
         except Exception:
             return
-        if region in ("separator", "heading"):
-            self._col_widths = {c: int(self.tv_dev.column(c, "width"))
-                                for c in self.tv_dev["columns"]}
+        if total_w < 200:
+            return
+        weights = {"ip": 1.15, "model": 1.25, "mac": 1.3, "what": 1.5,
+                   "down": 1.0, "up": 1.0, "total": 1.05, "limit": 0.7}
+        base = total_w / sum(weights.values())
+        for c, k in weights.items():
+            w = max(36, int(base * k))
+            self._dev_widths[c] = w
+            self.tv_dev.column(c, width=w)
+        self._remember_col_widths()
 
     # ------------------------------------------------------------------
     # 设备列表排序/渲染
@@ -498,6 +532,7 @@ class App:
             self.tv_dev.selection_set(sel[0])
         if hasattr(self, "lbl_count"):
             self.lbl_count.configure(text="%d 台" % len(want))
+        self._apply_dev_widths()
 
         # ---- 平台分布 ----
         self.tv_plat.delete(*self.tv_plat.get_children())
