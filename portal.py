@@ -70,8 +70,37 @@ def _report_crash(exc: BaseException):
         pass
 
 
+def _ensure_admin() -> bool:
+    """没管理员权限就自己请求提权（打包后 exe 不带 uac-admin 清单，避免无法启动）。
+
+    返回 True 表示已经以管理员运行，可以继续；
+    返回 False 表示已发起提权，本进程应退出。
+    """
+    try:
+        is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return True
+    if is_admin:
+        return True
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        args = ""
+        workdir = os.path.dirname(exe)
+    else:
+        exe = sys.executable
+        args = '"%s"' % os.path.abspath(__file__)
+        workdir = HERE
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args, workdir, 1)
+    except Exception:
+        return True
+    return rc <= 32     # 提权失败（用户取消）时也继续，只是功能受限
+
+
 def run(argv=None) -> int:
     _enable_dpi_awareness()
+    if not _ensure_admin():
+        return 0        # 已请求提权，交给新进程
     import appwin
     return appwin.run(argv)
 

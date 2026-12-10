@@ -28,6 +28,7 @@ if HERE not in sys.path:
 import apmode          # noqa: E402
 import realgw          # noqa: E402
 import traffic_card    # noqa: E402
+import identify        # noqa: E402
 
 UI_FONT = ("Microsoft YaHei UI", 9)
 MONO = ("Consolas", 9)
@@ -185,11 +186,12 @@ class App:
 
         # 左：设备
         left = ttk.LabelFrame(frame, text=" 设备 ", padding=4)
-        cols = ("ip", "mac", "what", "down", "up", "total", "limit")
+        cols = ("ip", "model", "mac", "what", "down", "up", "total", "limit")
         self.tv_dev = ttk.Treeview(left, columns=cols, show="headings", height=6,
                                    selectmode="browse")
-        for c, w, t in zip(cols, (92, 104, 108, 66, 66, 68, 52),
-                           ("IP", "MAC", "最近在干什么", "↓下载", "↑上传", "累计", "限速")):
+        for c, w, t in zip(cols, (92, 104, 96, 100, 62, 62, 64, 50),
+                           ("IP", "型号", "MAC", "最近在干什么",
+                            "↓下载", "↑上传", "累计", "限速")):
             self.tv_dev.heading(c, text=t)
             self.tv_dev.column(c, width=w, minwidth=44, stretch=(c == "what"),
                                anchor="w" if c == "what" else "center")
@@ -217,10 +219,10 @@ class App:
         pf.grid(row=0, column=0, sticky="nsew", pady=(0, 6))
 
         cf = ttk.LabelFrame(mid, text=" 已连接（系统热点） ", padding=4)
-        cols = ("mac", "host", "ip")
+        cols = ("ip", "model", "host", "mac")
         self.tv_clients = ttk.Treeview(cf, columns=cols, show="headings", height=4,
                                        selectmode="browse")
-        for c, w, t in zip(cols, (140, 150, 110), ("MAC", "主机名", "IP")):
+        for c, w, t in zip(cols, (100, 90, 96, 108), ("IP", "型号", "主机名", "MAC")):
             self.tv_clients.heading(c, text=t)
             self.tv_clients.column(c, width=w, anchor="w")
         self.tv_clients.pack(fill="both", expand=True)
@@ -381,7 +383,10 @@ class App:
                     if part.count(".") == 3:
                         ip = part
                         break
-            self.tv_clients.insert("", "end", values=(mac, host, ip))
+            model, conf = identify.identify_with_mac([host], [], [], mac)
+            if model and conf and conf not in ("确定", "主机名", "MAC"):
+                model = "%s（%s）" % (model, conf)
+            self.tv_clients.insert("", "end", values=(ip, model or "未知", host, mac))
 
     # -- 定时刷新 --------------------------------------------------------
     def _tick(self):
@@ -396,18 +401,31 @@ class App:
         self.snap = snap
 
         sel = self.tv_dev.selection()
-        self.tv_dev.delete(*self.tv_dev.get_children())
+        want = []
         for d in snap["devices"]:
             if not d.get("online") and not d.get("hosts"):
                 continue
             what = d.get("top_what") or "（未识别）"
             if d.get("top_app"):
                 what = "%s · %s" % (d["top_app"], d["top_what"])
-            self.tv_dev.insert("", "end", iid=d["ip"], values=(
-                d["ip"], d["mac"], what,
-                fmt_rate(d.get("down_bps", 0)), fmt_rate(d.get("up_bps", 0)),
-                fmt_bytes(d.get("total", 0)),
-                ("%g k" % d["limit_kbps"]) if d.get("limit_kbps") else "-"))
+            model = self._model_of(d)
+            want.append((d["ip"], (d["ip"], model, d["mac"], what,
+                                   fmt_rate(d.get("down_bps", 0)),
+                                   fmt_rate(d.get("up_bps", 0)),
+                                   fmt_bytes(d.get("total", 0)),
+                                   ("%g k" % d["limit_kbps"]) if d.get("limit_kbps") else "-")))
+        # 增量更新：同 IP 只改值，不删除重建（避免闪烁与耗时）
+        existing = set(self.tv_dev.get_children())
+        wanted = set(ip for ip, _ in want)
+        for ip in existing - wanted:
+            self.tv_dev.delete(ip)
+        for idx, (ip, values) in enumerate(want):
+            if ip in existing:
+                if tuple(self.tv_dev.item(ip, "values")) != values:
+                    self.tv_dev.item(ip, values=values)
+                self.tv_dev.move(ip, "", idx)
+            else:
+                self.tv_dev.insert("", idx, iid=ip, values=values)
         if sel and sel[0] in self.tv_dev.get_children():
             self.tv_dev.selection_set(sel[0])
 
@@ -462,7 +480,7 @@ class App:
         sel = self.tv_clients.selection()
         if not sel:
             return
-        ip = str(self.tv_clients.item(sel[0], "values")[2])
+        ip = str(self.tv_clients.item(sel[0], "values")[0])
         if ip and self.tv_dev.exists(ip):
             self.tv_dev.selection_set(ip)
             self.selected_ip = ip
@@ -526,6 +544,39 @@ class App:
         self._float = traffic_float.FloatingTrafficCard(
             self.root, lambda: self.snap, lambda: self._current_ip())
         self.log("[流量卡] 已弹出（双击=跟随选中设备，右键=关闭）", "sys")
+
+    # ------------------------------------------------------------------
+    # 设备型号识别
+    # ------------------------------------------------------------------
+    def _model_of(self, d: dict) -> str:
+        """根据 UA / 主机名 / 访问域名 推断设备型号，带 60 秒缓存。"""
+        ip = d.get("ip") or ""
+        cache = getattr(self, "_model_cache", None)
+        if cache is None:
+            cache = self._model_cache = {}
+        hosts = tuple(d.get("host_names") or self._client_hosts(ip))
+        key = (hosts, len(d.get("user_agents") or []),
+               d.get("top_app"), len(d.get("host_domains") or []))
+        hit = cache.get(ip)
+        if hit and hit[0] == key and time.time() - hit[2] < 60:
+            return hit[1]
+        model, conf = identify.identify_with_mac(
+            list(hosts), d.get("user_agents") or [],
+            d.get("host_domains") or [], d.get("mac") or "")
+        text = model or "未知"
+        if conf and conf not in ("确定", "主机名", "MAC"):
+            text = "%s（%s）" % (model, conf)
+        cache[ip] = (key, text, time.time())
+        return text
+
+    def _client_hosts(self, ip: str) -> list:
+        if not ip:
+            return []
+        for c in (self.snap.get("hotspot", {}) or {}).get("clients") or []:
+            host = c.get("host") or ""
+            if ip in host:
+                return [host]
+        return []
 
     def _current_ip(self) -> str:
         sel = self.tv_dev.selection()

@@ -260,7 +260,7 @@ class Gateway:
             "plain_http": [], "timeline": []}
         with self.lock:
             snap.update({
-                "hotspot": dict(self.hotspot),
+                "hotspot": self.hotspot_cached(),
                 "portal": self.portal.state(),
                 "uplink": (self.uplink or {}).get("display_name", ""),
                 "capture": (self.capture_adapter or {}).get("display_name", ""),
@@ -334,9 +334,10 @@ class Gateway:
         return limit_mod.limit(ip, kbps)
 
     def limits(self) -> dict:
+        """只读缓存，后台刷新；界面刷新调用它不会卡。"""
         import limit as limit_mod
         try:
-            return limit_mod.list_limits()
+            return limit_mod.list_limits_bg()
         except Exception:
             return {}
 
@@ -351,6 +352,40 @@ class Gateway:
                 if ip.startswith("192.168.137."):
                     return ip
         return ""
+
+    # ------------------------------------------------------------------
+    # 热点状态缓存（hotspot_refresh 走 WinRT，单次约 1.2 秒，绝不能每帧都调）
+    # ------------------------------------------------------------------
+    def hotspot_cached(self) -> dict:
+        """只返回缓存，永不阻塞、永不起线程。"""
+        if not hasattr(self, "_hs_cache"):
+            self._hs_cache = {}
+            self._hs_ts = 0.0
+            self._hs_thread = None
+        return self._hs_cache or dict(self.hotspot)
+
+    def refresh_hotspot_async(self, min_interval: float = 8.0) -> None:
+        """需要时在后台刷新一次（界面可以在空闲时调用）。"""
+        if not hasattr(self, "_hs_cache"):
+            self._hs_cache = {}
+            self._hs_ts = 0.0
+            self._hs_thread = None
+        now = time.time()
+        if now - self._hs_ts < min_interval:
+            return
+        t = self._hs_thread
+        if t is not None and t.is_alive():
+            return
+        self._hs_thread = threading.Thread(target=self._hs_refresh_worker, daemon=True)
+        self._hs_thread.start()
+
+    def _hs_refresh_worker(self) -> None:
+        try:
+            self.hotspot_refresh()
+            self._hs_cache = dict(self.hotspot)
+            self._hs_ts = time.time()
+        except Exception:
+            pass
 
     def pick_capture_adapter(self) -> dict:
         """抓包优先选热点网卡（能看到手机流量），其次上行网卡。

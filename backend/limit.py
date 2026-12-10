@@ -165,6 +165,7 @@ def limit(ip: str, kbps: float) -> dict:
         out = _ps(REMOVE_TPL.format(name=name))
         cache.pop(ip, None)
         _save_cache(cache)
+        _LIST_CACHE["ts"] = 0.0
         return {"ok": "EXISTS=False" in out, "raw": out, "ip": ip, "kbps": 0}
 
     if not is_admin():
@@ -172,6 +173,7 @@ def limit(ip: str, kbps: float) -> dict:
 
     bits = int(float(kbps) * 1000)
     out = _ps(CREATE_TPL.format(name=name, ip=ip, bits=bits))
+    _LIST_CACHE["ts"] = 0.0
     ok = "RESULT=CREATED" in out and "EXISTS=True" in out
     if ok:
         cache[ip] = float(kbps)
@@ -182,11 +184,20 @@ def limit(ip: str, kbps: float) -> dict:
 def clear_all() -> dict:
     _ps(CLEAR_TPL.format(prefix=PREFIX))
     _save_cache({})
+    _LIST_CACHE["ts"] = 0.0
+    _LIST_CACHE["data"] = {}
     return {"ok": True, "raw": "cleared"}
 
 
-def list_limits() -> dict:
+_LIST_CACHE = {"ts": 0.0, "data": {}}
+_LIST_TTL = 30.0
+
+
+def list_limits(force: bool = False) -> dict:
     """返回 {IP: kbps}。策略是否存在由系统决定，限速值取自缓存。"""
+    now = time.time()
+    if not force and now - _LIST_CACHE["ts"] < _LIST_TTL:
+        return dict(_LIST_CACHE["data"])
     out = _ps(LIST_TPL.format(prefix=PREFIX))
     names = [l[len("NAME="):].strip() for l in out.splitlines()
              if l.startswith("NAME=")]
@@ -200,9 +211,31 @@ def list_limits() -> dict:
         if ip not in result:
             cache.pop(ip, None)
     _save_cache(cache)
+    _LIST_CACHE["ts"] = time.time()
+    _LIST_CACHE["data"] = dict(result)
     return result
 
 
 def purge_stale() -> dict:
     """清掉所有前缀策略（含早期测试残留）。"""
     return clear_all()
+
+# ---------------------------------------------------------------------------
+# 后台刷新（界面绝不能等 PowerShell）
+# ---------------------------------------------------------------------------
+_bg_thread = None
+_bg_lock = __import__("threading").Lock()
+
+
+def list_limits_bg() -> dict:
+    """立即返回缓存；同时后台刷新，绝不阻塞界面。"""
+    global _bg_thread
+    now = time.time()
+    if now - _LIST_CACHE["ts"] < _LIST_TTL:
+        return dict(_LIST_CACHE["data"])
+    with _bg_lock:
+        if _bg_thread is None or not _bg_thread.is_alive():
+            _bg_thread = __import__("threading").Thread(
+                target=lambda: list_limits(force=True), daemon=True)
+            _bg_thread.start()
+    return dict(_LIST_CACHE["data"])
