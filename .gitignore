@@ -29,3 +29,6 @@ desktop.ini
 
 # 大体积原始数据（用 tools/gen_oui.py 生成 oui.csv.gz）
 tools/manuf.txt
+
+# Release 鎵撳嚭鐨勫帇缂╁寘
+release/*.zip
