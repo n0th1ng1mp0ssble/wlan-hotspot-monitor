@@ -92,7 +92,7 @@ class App:
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         # Tk 报的是缩放后的逻辑像素；按可用区域取窗口，留出任务栏
         w = max(1120, min(sw - 40, 1560))
-        h = max(640, min(920, sh - 110))
+        h = max(680, sh - 80)
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2 - 10)
         self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
@@ -134,7 +134,7 @@ class App:
     def _adapter_table(self):
         f = ttk.LabelFrame(self.root, text=" 上行网卡（点一行 = 共享这张网卡的流量） ", padding=4)
         cols = ("name", "ip", "gw", "state", "up")
-        self.tv_adapter = ttk.Treeview(f, columns=cols, show="headings", height=4,
+        self.tv_adapter = ttk.Treeview(f, columns=cols, show="headings", height=3,
                                        selectmode="browse")
         for c, w, t in zip(cols, (170, 130, 120, 70, 190),
                            ("网卡", "IPv4", "网关", "状态", "说明")):
@@ -142,8 +142,8 @@ class App:
             self.tv_adapter.column(c, width=w, minwidth=60, stretch=(c == "up"))
         self.tv_adapter.pack(fill="x")
         self.tv_adapter.bind("<<TreeviewSelect>>", self._on_adapter_select)
-        ttk.Label(f, text="选中的网卡会被设为 ICS 的「公用网络」，热点网卡为「专用网络」。",
-                  foreground="#777").pack(fill="x", pady=(4, 0))
+        ttk.Label(f, text="选中网卡即设为 ICS 公用网络、热点网卡为专用网络；点「修复共享」生效",
+                  foreground="#777").pack(fill="x", pady=(2, 0))
         return f
 
     # -- 3. 热点控制条 ---------------------------------------------------
@@ -177,35 +177,117 @@ class App:
         return f
 
     # -- 4. 主区：设备 / 平台分布 / 数据包流向 ---------------------------
+    # ------------------------------------------------------------------
+    # 事件处理
+    # ------------------------------------------------------------------
+    def _on_adapter_select(self, _e=None):
+        sel = self.tv_adapter.selection()
+        if not sel:
+            return
+        for a in self.gw.adapters:
+            if str(a.get("ifindex") or a.get("name")) == sel[0]:
+                self.gw.select_uplink(a)
+                self.log("[上行] 已选中 %s" % a.get("display_name"), "sys")
+                break
+
+    def _on_device_select(self, _e=None):
+        sel = self.tv_dev.selection()
+        if not sel:
+            return
+        self.selected_ip = sel[0]
+        self._render_flows(self.selected_ip)
+
+    def _on_client_select(self, _e=None):
+        sel = self.tv_clients.selection()
+        if not sel:
+            return
+        ip = str(self.tv_clients.item(sel[0], "values")[0])
+        if ip and ip != "-" and self.tv_dev.exists(ip):
+            self.tv_dev.selection_set(ip)
+            self.tv_dev.see(ip)
+            self.selected_ip = ip
+            self._render_flows(ip)
+
+    def _render_flows(self, ip: str):
+        self.tv_flow.delete(*self.tv_flow.get_children())
+        flows = self.gw.analyzer.device_flows(ip) if self.gw.analyzer else []
+        for f in flows:
+            self.tv_flow.insert("", "end", values=(
+                f["host"], f["platform"], f["app"] or "-", f["what"] or "-",
+                fmt_bytes(f["bytes"]), fmt_ago(f["last"])))
+        summary = self.gw.device_summary(ip) if ip else ""
+        if hasattr(self, "lbl_dev"):
+            self.lbl_dev.configure(text=("归纳：%s" % summary) if summary else
+                                   "在上方设备列表里选一台设备")
+
     def _main_area(self):
-        frame = ttk.Frame(self.root)
-        frame.columnconfigure(0, weight=3, minsize=330)
-        frame.columnconfigure(1, weight=2, minsize=210)
-        frame.columnconfigure(2, weight=4, minsize=390)
+        outer = ttk.Frame(self.root)
+        outer.rowconfigure(0, weight=1)
+        outer.columnconfigure(0, weight=1)
+        frame = ttk.Frame(outer)
+        frame.grid(row=0, column=0, sticky="nsew")
+        frame.columnconfigure(0, weight=4, minsize=430)
+        frame.columnconfigure(1, weight=3, minsize=300)
+        frame.columnconfigure(2, weight=5, minsize=400)
         frame.rowconfigure(0, weight=1)
 
-        # 左：设备
+        # ---------------- 左：设备 ----------------
         left = ttk.LabelFrame(frame, text=" 设备 ", padding=4)
+
+        bar = ttk.Frame(left)
+        bar.pack(fill="x", pady=(0, 4))
+        ttk.Label(bar, text="排序").pack(side="left")
+        self.var_sort = tk.StringVar(value="IP")
+        ttk.Combobox(bar, textvariable=self.var_sort, width=7, state="readonly",
+                     values=("IP", "下载", "上传", "累计", "最近")).pack(side="left", padx=3)
+        self.var_sort_desc = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="降序", variable=self.var_sort_desc,
+                        command=self.refresh_view).pack(side="left", padx=4)
+        ttk.Button(bar, text="手动刷新", command=self.refresh_view).pack(side="left", padx=4)
+        self.lbl_count = ttk.Label(bar, text="", foreground="#777")
+        self.lbl_count.pack(side="left", padx=6)
+
         cols = ("ip", "model", "mac", "what", "down", "up", "total", "limit")
-        self.tv_dev = ttk.Treeview(left, columns=cols, show="headings", height=6,
+        self.tv_dev = ttk.Treeview(left, columns=cols, show="headings", height=5,
                                    selectmode="browse")
-        for c, w, t in zip(cols, (92, 104, 96, 100, 62, 62, 64, 50),
-                           ("IP", "型号", "MAC", "最近在干什么",
+        for c, w, t in zip(cols, (86, 88, 90, 92, 64, 64, 66, 50),
+                           ("IP", "设备", "MAC", "最近在干什么",
                             "↓下载", "↑上传", "累计", "限速")):
-            self.tv_dev.heading(c, text=t)
-            self.tv_dev.column(c, width=w, minwidth=44, stretch=(c == "what"),
-                               anchor="w" if c == "what" else "center")
+            self.tv_dev.heading(c, text=t, command=lambda cc=c: self._sort_by(cc))
+            self.tv_dev.column(c, width=w, minwidth=50, stretch=(c == "what"),
+                               anchor="w" if c in ("model", "what") else "center")
         sb = ttk.Scrollbar(left, orient="vertical", command=self.tv_dev.yview)
-        self.tv_dev.configure(yscrollcommand=sb.set)
-        self.tv_dev.pack(side="left", fill="both", expand=True)
+        hsb = ttk.Scrollbar(left, orient="horizontal", command=self.tv_dev.xview)
+        self.tv_dev.configure(yscrollcommand=sb.set, xscrollcommand=hsb.set)
         sb.pack(side="right", fill="y")
+        hsb.pack(side="bottom", fill="x")
+        self.tv_dev.pack(side="left", fill="both", expand=True)
+        self.tv_dev.bind("<ButtonRelease-1>", self._remember_col_widths)
         self.tv_dev.bind("<<TreeviewSelect>>", self._on_device_select)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
-        # 中：平台分布 + 已连接客户端
+        # ---------------- 中：已连接 + 平台分布 ----------------
         mid = ttk.Frame(frame)
-        mid.rowconfigure(0, weight=1)
-        mid.rowconfigure(1, weight=1)
+        mid.rowconfigure(0, weight=2)
+        mid.rowconfigure(1, weight=3)
+
+        cf = ttk.LabelFrame(mid, text=" 已连接设备（系统热点） ", padding=4)
+        self.lbl_clients = ttk.Label(cf, text="读取中…", foreground="#555",
+                                     wraplength=290, justify="left")
+        self.lbl_clients.pack(fill="x", pady=(0, 3))
+        cols = ("ip", "model", "host", "mac")
+        self.tv_clients = ttk.Treeview(cf, columns=cols, show="headings", height=4,
+                                       selectmode="browse")
+        for c, w, t in zip(cols, (98, 92, 96, 110), ("IP", "设备", "主机名", "MAC")):
+            self.tv_clients.heading(c, text=t)
+            self.tv_clients.column(c, width=w, minwidth=56,
+                                   anchor="w" if c in ("model", "host") else "center")
+        csb = ttk.Scrollbar(cf, orient="vertical", command=self.tv_clients.yview)
+        self.tv_clients.configure(yscrollcommand=csb.set)
+        csb.pack(side="right", fill="y")
+        self.tv_clients.pack(side="left", fill="both", expand=True)
+        self.tv_clients.bind("<<TreeviewSelect>>", self._on_client_select)
+        cf.grid(row=0, column=0, sticky="nsew", pady=(0, 6))
 
         pf = ttk.LabelFrame(mid, text=" 平台分布 ", padding=4)
         cols = ("plat", "bytes", "pkts")
@@ -216,50 +298,30 @@ class App:
             self.tv_plat.column(c, width=w, minwidth=40, stretch=(c == "plat"),
                                 anchor="w" if c == "plat" else "center")
         self.tv_plat.pack(fill="both", expand=True)
-        pf.grid(row=0, column=0, sticky="nsew", pady=(0, 6))
-
-        cf = ttk.LabelFrame(mid, text=" 已连接（系统热点） ", padding=4)
-        cols = ("ip", "model", "host", "mac")
-        self.tv_clients = ttk.Treeview(cf, columns=cols, show="headings", height=4,
-                                       selectmode="browse")
-        for c, w, t in zip(cols, (100, 90, 96, 108), ("IP", "型号", "主机名", "MAC")):
-            self.tv_clients.heading(c, text=t)
-            self.tv_clients.column(c, width=w, anchor="w")
-        self.tv_clients.pack(fill="both", expand=True)
-        self.tv_clients.bind("<<TreeviewSelect>>", self._on_client_select)
-        cf.grid(row=1, column=0, sticky="nsew")
+        pf.grid(row=1, column=0, sticky="nsew")
         mid.grid(row=0, column=1, sticky="nsew", padx=(0, 8))
 
-        # 右：数据包流向 + 限速
+        # ---------------- 右：数据包流向 + 限速 ----------------
         right = ttk.Frame(frame)
         right.rowconfigure(0, weight=3)
         right.rowconfigure(1, weight=0)
 
-        ff = ttk.LabelFrame(right, text=" 数据包流向（这台设备在访问什么） ", padding=4)
+        ff = ttk.LabelFrame(right, text=" 数据包流向（选中设备在访问什么） ", padding=4)
         cols = ("host", "plat", "app", "what", "bytes", "last")
-        self.tv_flow = ttk.Treeview(ff, columns=cols, show="headings", height=6,
+        self.tv_flow = ttk.Treeview(ff, columns=cols, show="headings", height=5,
                                     selectmode="browse")
-        for c, w, t in zip(cols, (170, 66, 62, 80, 54, 58),
+        for c, w, t in zip(cols, (140, 62, 58, 74, 54, 54),
                            ("域名（SNI / DNS）", "平台", "应用", "行为", "字节", "最近")):
             self.tv_flow.heading(c, text=t)
             self.tv_flow.column(c, width=w, minwidth=48, stretch=(c == "host"),
                                 anchor="w" if c == "host" else "center")
         fsb = ttk.Scrollbar(ff, orient="vertical", command=self.tv_flow.yview)
-        hsb = ttk.Scrollbar(ff, orient="horizontal", command=self.tv_flow.xview)
-        self.tv_flow.configure(yscrollcommand=fsb.set, xscrollcommand=hsb.set)
+        fhs = ttk.Scrollbar(ff, orient="horizontal", command=self.tv_flow.xview)
+        self.tv_flow.configure(yscrollcommand=fsb.set, xscrollcommand=fhs.set)
         fsb.pack(side="right", fill="y")
-        hsb.pack(side="bottom", fill="x")
+        fhs.pack(side="bottom", fill="x")
         self.tv_flow.pack(side="left", fill="both", expand=True)
-        self.lbl_dev = ttk.Label(ff, text="选中一台设备，这里显示它的域名与平台",
-                                 foreground="#555", wraplength=520, justify="left")
         ff.grid(row=0, column=0, sticky="nsew")
-        self.lbl_dev.master.pack_propagate(True)
-        ff.pack_propagate(True)
-        # 把归纳标签放到流向框底部
-        self.lbl_dev.pack_forget()
-        self.lbl_dev2 = ttk.Label(right, text="", foreground="#555", wraplength=440,
-                                  justify="left")
-        self.lbl_dev2.grid(row=2, column=0, sticky="w", pady=(4, 0))
 
         lim = ttk.LabelFrame(right, text=" 限速 / 用量 ", padding=4)
         r1 = ttk.Frame(lim)
@@ -267,31 +329,80 @@ class App:
         ttk.Label(r1, text="限速").pack(side="left")
         self.var_limit = tk.StringVar(value="")
         ttk.Entry(r1, textvariable=self.var_limit, width=9).pack(side="left", padx=4)
-        ttk.Label(r1, text="kbps（0=不限速，只控上行）").pack(side="left")
+        ttk.Label(r1, text="kbps（0=不限，仅上行）").pack(side="left")
         r2 = ttk.Frame(lim)
         r2.pack(fill="x", pady=(4, 0))
         ttk.Button(r2, text="应用限速", command=self.apply_limit).pack(side="left")
         ttk.Button(r2, text="取消限速", command=lambda: self._set_limit(0)).pack(
             side="left", padx=6)
         ttk.Button(r2, text="全部取消", command=self.clear_limits).pack(side="left")
-        self.lbl_limit = ttk.Label(lim, text="", foreground="#0a6", wraplength=440,
+        self.lbl_limit = ttk.Label(lim, text="", foreground="#0a6", wraplength=370,
                                    justify="left")
         self.lbl_limit.pack(fill="x", pady=(4, 0))
         lim.grid(row=1, column=0, sticky="ew", pady=(6, 0))
-
-        # 流量统计卡片：贴在主区右栏底部
-        cf = ttk.LabelFrame(right, text=" 流量统计 ", padding=4)
-        self.card = traffic_card.TrafficCard(cf)
-        self.card.pack()
-        cf.grid(row=2, column=0, sticky="e", pady=(6, 0))
-
         right.grid(row=0, column=2, sticky="nsew")
-        return frame
+
+        # ---------------- 主区下方：归纳 + 流量统计卡 ----------------
+        bottom = ttk.Frame(outer)
+        bottom.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.card = traffic_card.TrafficCard(bottom)
+        self.card.pack(side="right", padx=(10, 0))
+        self.lbl_dev = ttk.Label(bottom, text="", foreground="#444",
+                                 wraplength=1050, justify="left")
+        self.lbl_dev.pack(side="left", anchor="n", pady=6)
+        self.lbl_dev2 = self.lbl_dev
+        return outer
+
+    # ------------------------------------------------------------------
+    # 排序
+    # ------------------------------------------------------------------
+    def _sort_by(self, col: str):
+        m = {"down": "下载", "up": "上传", "total": "累计",
+             "ip": "IP", "what": "最近"}
+        target = m.get(col)
+        if not target:
+            return
+        if self.var_sort.get() == target:
+            self.var_sort_desc.set(not self.var_sort_desc.get())
+        else:
+            self.var_sort.set(target)
+            self.var_sort_desc.set(target in ("下载", "上传", "累计"))
+        self.refresh_view()
+
+    def _remember_col_widths(self, event=None):
+        try:
+            region = self.tv_dev.identify_region(event.x, event.y) if event else ""
+        except Exception:
+            return
+        if region in ("separator", "heading"):
+            self._col_widths = {c: int(self.tv_dev.column(c, "width"))
+                                for c in self.tv_dev["columns"]}
+
+    # ------------------------------------------------------------------
+    # 设备列表排序/渲染
+    # ------------------------------------------------------------------
+    def _sort_keys(self, devices: list) -> list:
+        mode = self.var_sort.get()
+        desc = bool(self.var_sort_desc.get())
+        if mode == "IP":
+            def key(d):
+                parts = d["ip"].split(".")
+                return tuple(int(p) if p.isdigit() else 0 for p in parts)
+        elif mode == "下载":
+            key = lambda d: d.get("down_bps", 0)
+        elif mode == "上传":
+            key = lambda d: d.get("up_bps", 0)
+        elif mode == "累计":
+            key = lambda d: d.get("total", 0)
+        else:  # 最近
+            key = lambda d: d.get("last", 0)
+        return sorted(devices, key=key, reverse=desc)
+
 
     # -- 5. 日志 ---------------------------------------------------------
     def _log_panel(self):
         f = ttk.LabelFrame(self.root, text=" 日志（网关事件 + 系统调用原话） ", padding=4)
-        self.txt_log = tk.Text(f, height=12, font=MONO, wrap="none", bg="#0b1220", fg="#cfe3ff")
+        self.txt_log = tk.Text(f, height=6, font=MONO, wrap="none", bg="#0b1220", fg="#cfe3ff")
         sb = ttk.Scrollbar(f, orient="vertical", command=self.txt_log.yview)
         self.txt_log.configure(yscrollcommand=sb.set)
         self.txt_log.pack(side="left", fill="both", expand=True)
@@ -345,50 +456,6 @@ class App:
         self.render_adapters()
         self.render_hotspot()
 
-    def render_adapters(self):
-        self.tv_adapter.delete(*self.tv_adapter.get_children())
-        for a in self.gw.adapters:
-            ipv4 = ", ".join(a.get("ipv4") or []) or "-"
-            gw = a.get("gateway") or "-"
-            up = "上行" if a is self.gw.uplink else (
-                "抓包网卡" if a is self.gw.capture_adapter else "")
-            self.tv_adapter.insert("", "end", iid=str(a.get("ifindex") or a.get("name")),
-                                   values=(a.get("display_name"), ipv4, gw,
-                                           a.get("status_text") or a.get("status") or "-", up))
-
-    def render_hotspot(self):
-        h = self.gw.hotspot
-        if not self.var_ssid.get() and h.get("ssid"):
-            self.var_ssid.set(h["ssid"])
-            self.var_pass.set(h.get("passphrase") or "")
-            amap = {"Wpa2": "WPA2", "Wpa3": "WPA3", "Both": "WPA2/WPA3 混合"}
-            if h.get("auth") in amap:
-                self.var_auth.set(amap[h["auth"]])
-        state = {"On": "已开启", "Off": "已关闭"}.get(h.get("state"), h.get("state") or "未知")
-        self.lbl_hs.configure(
-            text="%s · %s · 客户端 %s/%s · 抓包 %s"
-                 % (state, h.get("ssid") or "-", h.get("clientCount", 0),
-                    h.get("maxClients", 0),
-                    (self.gw.capture_adapter or {}).get("display_name", "-")))
-        self.tv_clients.delete(*self.tv_clients.get_children())
-        ip_by_mac = {}
-        for d in self.snap.get("devices", []):
-            ip_by_mac[(d.get("mac") or "").upper()] = d["ip"]
-        for c in h.get("clients") or []:
-            mac = (c.get("mac") or "").upper()
-            host = c.get("host", "")
-            ip = ip_by_mac.get(mac, "")
-            if not ip and host:
-                for part in host.replace(",", " ").split():
-                    if part.count(".") == 3:
-                        ip = part
-                        break
-            model, conf = identify.identify_with_mac([host], [], [], mac)
-            if model and conf and conf not in ("确定", "主机名", "MAC"):
-                model = "%s（%s）" % (model, conf)
-            self.tv_clients.insert("", "end", values=(ip, model or "未知", host, mac))
-
-    # -- 定时刷新 --------------------------------------------------------
     def _tick(self):
         try:
             self.refresh_view()
@@ -400,21 +467,22 @@ class App:
         snap = self.gw.snapshot()
         self.snap = snap
 
+        # ---- 设备表：排序 + 增量更新 ----
         sel = self.tv_dev.selection()
+        rows = [d for d in snap["devices"] if d.get("online") or d.get("hosts")]
+        rows = self._sort_keys(rows)
+
         want = []
-        for d in snap["devices"]:
-            if not d.get("online") and not d.get("hosts"):
-                continue
+        for d in rows:
             what = d.get("top_what") or "（未识别）"
             if d.get("top_app"):
                 what = "%s · %s" % (d["top_app"], d["top_what"])
-            model = self._model_of(d)
-            want.append((d["ip"], (d["ip"], model, d["mac"], what,
-                                   fmt_rate(d.get("down_bps", 0)),
-                                   fmt_rate(d.get("up_bps", 0)),
-                                   fmt_bytes(d.get("total", 0)),
-                                   ("%g k" % d["limit_kbps"]) if d.get("limit_kbps") else "-")))
-        # 增量更新：同 IP 只改值，不删除重建（避免闪烁与耗时）
+            want.append((d["ip"], (
+                d["ip"], self._model_of(d), d["mac"], what,
+                fmt_rate(d.get("down_bps", 0)), fmt_rate(d.get("up_bps", 0)),
+                fmt_bytes(d.get("total", 0)),
+                ("%g k" % d["limit_kbps"]) if d.get("limit_kbps") else "-")))
+
         existing = set(self.tv_dev.get_children())
         wanted = set(ip for ip, _ in want)
         for ip in existing - wanted:
@@ -428,18 +496,22 @@ class App:
                 self.tv_dev.insert("", idx, iid=ip, values=values)
         if sel and sel[0] in self.tv_dev.get_children():
             self.tv_dev.selection_set(sel[0])
+        if hasattr(self, "lbl_count"):
+            self.lbl_count.configure(text="%d 台" % len(want))
 
-        # 平台分布（全局）
+        # ---- 平台分布 ----
         self.tv_plat.delete(*self.tv_plat.get_children())
-        for row in snap.get("platform_stats", [])[:12]:
-            self.tv_plat.insert("", "end", values=(row["platform"], fmt_bytes(row["bytes"]),
+        for row in (snap.get("platform_stats") or [])[:15]:
+            self.tv_plat.insert("", "end", values=(row["platform"],
+                                                   fmt_bytes(row["bytes"]),
                                                    row["packets"]))
 
-        # 顶部统计卡
-        up_total = sum(float(d.get("up_total") or 0) for d in snap["devices"])
-        down_total = sum(float(d.get("down_total") or 0) for d in snap["devices"])
-        self.card.update_values(up_total, down_total)
+        # ---- 流量卡 ----
+        up = sum(float(d.get("up_total") or 0) for d in snap["devices"])
+        down = sum(float(d.get("down_total") or 0) for d in snap["devices"])
+        self.card.update_values(up, down)
 
+        # ---- 顶部状态 ----
         st = snap["capture_stats"]
         self.lbl_badge.configure(
             text="抓包 %s · 帧 %s · 包 %s · 设备 %d · %s"
@@ -447,57 +519,79 @@ class App:
                     snap.get("packets", 0), len(snap["devices"]),
                     "管理员" if snap["admin"] else "普通权限"))
 
-        if self.selected_ip:
-            self._render_flows(self.selected_ip)
-        dev_sel = self._current_ip()
-        dev = next((d for d in snap["devices"] if d["ip"] == dev_sel), None)
-        self._update_control(dev)
+        # ---- 选中设备的流向与归纳 ----
+        ip = self._current_ip()
+        if ip:
+            self._render_flows(ip)
+        self._update_control(next((d for d in snap["devices"]
+                                   if d["ip"] == ip), None))
         self.render_adapters()
         self.render_hotspot()
 
-    # ==================================================================
-    # 事件
-    # ==================================================================
-    def _on_adapter_select(self, _e=None):
-        sel = self.tv_adapter.selection()
-        if not sel:
-            return
+    def _render_http(self):
+        pass
+
+    def render_adapters(self):
+        self.tv_adapter.delete(*self.tv_adapter.get_children())
         for a in self.gw.adapters:
-            if str(a.get("ifindex") or a.get("name")) == sel[0]:
-                self.gw.select_uplink(a)
-                self.log("[上行] 已选中 %s（%s）"
-                         % (a.get("display_name"), ", ".join(a.get("ipv4") or []) or "无 IP"), "sys")
-                break
+            ipv4 = ", ".join(a.get("ipv4") or []) or "-"
+            gw = a.get("gateway") or "-"
+            up = "上行" if a is self.gw.uplink else (
+                "抓包网卡" if a is self.gw.capture_adapter else "")
+            self.tv_adapter.insert("", "end", iid=str(a.get("ifindex") or a.get("name")),
+                                   values=(a.get("display_name"), ipv4, gw,
+                                           a.get("status_text") or a.get("status") or "-", up))
 
-    def _on_device_select(self, _e=None):
-        sel = self.tv_dev.selection()
-        if not sel:
-            return
-        self.selected_ip = sel[0]
-        self._render_flows(self.selected_ip)
+    def render_hotspot(self):
+        # 优先用实时对象；缓存只在拿不到时兜底
+        h = self.gw.hotspot or {}
+        clients = h.get("clients") or []
+        if not clients:
+            cached = self.gw.hotspot_cached() or {}
+            if cached.get("clients"):
+                h = cached
 
-    def _on_client_select(self, _e=None):
-        sel = self.tv_clients.selection()
-        if not sel:
-            return
-        ip = str(self.tv_clients.item(sel[0], "values")[0])
-        if ip and self.tv_dev.exists(ip):
-            self.tv_dev.selection_set(ip)
-            self.selected_ip = ip
-            self._render_flows(ip)
+        if not self.var_ssid.get() and h.get("ssid"):
+            self.var_ssid.set(h["ssid"])
+            self.var_pass.set(h.get("passphrase") or "")
+            amap = {"Wpa2": "WPA2", "Wpa3": "WPA3", "Both": "WPA2/WPA3 混合"}
+            if h.get("auth") in amap:
+                self.var_auth.set(amap[h["auth"]])
 
-    def _render_flows(self, ip: str):
-        self.tv_flow.delete(*self.tv_flow.get_children())
-        flows = self.gw.analyzer.device_flows(ip) if self.gw.analyzer else []
-        for f in flows:
-            self.tv_flow.insert("", "end", values=(
-                f["host"], f["platform"], f["app"] or "-", f["what"] or "-",
-                fmt_bytes(f["bytes"]), fmt_ago(f["last"])))
-        self.lbl_dev2.configure(text="归纳：%s" % self.gw.device_summary(ip))
+        state = {"On": "已开启", "Off": "已关闭"}.get(h.get("state"), h.get("state") or "未知")
+        clients = h.get("clients") or []
+        self.lbl_hs.configure(
+            text="%s · %s · 客户端 %d/%s · 抓包 %s"
+                 % (state, h.get("ssid") or "-", len(clients),
+                    h.get("maxClients", 0),
+                    (self.gw.capture_adapter or {}).get("display_name", "-")))
+        if hasattr(self, "lbl_clients"):
+            if clients:
+                self.lbl_clients.configure(
+                    text="已在热点上 %d 台设备（最大 %s）" % (len(clients),
+                                                         h.get("maxClients", "?")))
+            else:
+                self.lbl_clients.configure(
+                    text="暂无设备连接（热点状态：%s）" % state)
 
-    # ==================================================================
-    # 热点操作
-    # ==================================================================
+        self.tv_clients.delete(*self.tv_clients.get_children())
+        ip_by_mac = {}
+        for d in self.snap.get("devices", []):
+            ip_by_mac[(d.get("mac") or "").upper()] = d["ip"]
+        for c in clients:
+            mac = (c.get("mac") or "").upper()
+            host = c.get("host", "")
+            ip = ip_by_mac.get(mac, "")
+            if not ip and host:
+                for part in host.replace(",", " ").split():
+                    if part.count(".") == 3:
+                        ip = part
+                        break
+            model, conf = identify.identify_with_mac([host], [], [], mac)
+            if model and conf and conf not in ("确定", "主机名", "MAC"):
+                model = "%s（%s）" % (model, conf)
+            self.tv_clients.insert("", "end", values=(ip or "-", model or "未知", host, mac))
+
     def apply_hotspot(self):
         ssid = self.var_ssid.get().strip() or "WLAN-Hotspot"
         pwd = self.var_pass.get()
@@ -666,3 +760,10 @@ def run(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(run())
+    def _render_flows_text(self, ip: str) -> str:
+        flows = self.gw.analyzer.device_flows(ip) if self.gw.analyzer else []
+        if not flows:
+            return ""
+        top = flows[:6]
+        names = "、".join("%s(%s)" % (f["host"], fmt_bytes(f["bytes"])) for f in top)
+        return "主要在访问 %s" % names
