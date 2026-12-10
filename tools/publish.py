@@ -50,8 +50,8 @@ def api(method, path, token, payload=None):
         return 0, {"message": str(exc)}
 
 
-def git(args, **kw):
-    return subprocess.run(["git"] + args, cwd=HERE, capture_output=True,
+def git(*args, **kw):
+    return subprocess.run(["git"] + list(args), cwd=HERE, capture_output=True,
                           text=True, encoding="utf-8", errors="replace", **kw)
 
 
