@@ -394,3 +394,55 @@ def friendly(text: str) -> tuple:
     if "mobile device" in d or ("usb" in d and "ethernet" in d):
         return vendor, "usb"
     return vendor, "ethernet"
+
+# ---------------------------------------------------------------------------
+# Internet 连接共享（ICS）修复
+# ---------------------------------------------------------------------------
+
+ICS_PS = r"""
+$ErrorActionPreference='Stop'
+try {
+  $m = New-Object -ComObject HNetCfg.HNetShare
+  $pub = $null; $prv = $null
+  foreach ($c in @($m.EnumEveryConnection)) {
+    $n = '' + $m.NetConnectionProps.Invoke($c).Name
+    if ($n -eq 'PUBNAME') { $pub = $c }
+    if ($n -like 'PRVNAME*') { $prv = $c }
+  }
+  if ($pub -eq $null) { throw ('找不到上网网卡: PUBNAME') }
+  if ($prv -eq $null) { throw '找不到热点网卡' }
+  $pc = $m.INetSharingConfigurationForINetConnection.Invoke($pub)
+  $vc = $m.INetSharingConfigurationForINetConnection.Invoke($prv)
+  if (-not $pc.SharingEnabled) { $pc.EnableSharing(0) }
+  if (-not $vc.SharingEnabled) { $vc.EnableSharing(1) }
+  if ($pc.SharingEnabled -and $vc.SharingEnabled) { 'OK 共享已修复' }
+  else { 'FAIL 共享未生效' }
+} catch { 'ERR ' + $_.Exception.Message }
+"""
+
+
+def fix_sharing(uplink_name: str, hotspot_prefix: str = "本地连接*") -> dict:
+    """把 uplink 设为 ICS 的公用网络、热点网卡设为专用网络。"""
+    if not uplink_name:
+        return {"ok": False, "msg": "没有指定上网网卡"}
+    script = (ICS_PS.replace("PUBNAME", uplink_name.replace("'", "''"))
+              .replace("PRVNAME", hotspot_prefix.replace("'", "''")))
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                       "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    try:
+        p = subprocess.run([exe, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-Command", script],
+                           capture_output=True, timeout=60,
+                           creationflags=0x08000000)
+    except Exception as exc:                                  # noqa: BLE001
+        return {"ok": False, "msg": "调用失败：%s" % exc}
+    raw = (p.stdout + p.stderr)
+    for enc in ("utf-8", "gbk"):
+        try:
+            text = raw.decode(enc).strip()
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        text = raw.decode("latin-1", "replace").strip()
+    return {"ok": text.startswith("OK"), "msg": text[:300]}

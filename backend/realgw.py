@@ -269,6 +269,11 @@ class Gateway:
                 "admin": apmode.is_admin(),
                 "npcap": {"ok": self.npcap_ok, "error": self.npcap_error},
             })
+        try:
+            snap["platform_stats"] = (self.analyzer.platform_stats()
+                                      if self.analyzer else [])
+        except Exception:
+            snap["platform_stats"] = []
         self._calc_speeds(snap["devices"])
         limits = self.limits()
         for d in snap["devices"]:
@@ -348,8 +353,17 @@ class Gateway:
         return ""
 
     def pick_capture_adapter(self) -> dict:
-        """抓包优先选热点网卡（能看到手机流量），其次上行网卡。"""
-        hot = next((a for a in self.adapters
-                    if any(ip.startswith("192.168.137.") for ip in a.get("ipv4", []))), None)
+        """抓包优先选热点网卡（能看到手机流量），其次上行网卡。
+
+        热点刚启动时网卡可能还没有 192.168.137.x 地址，
+        所以再按描述（Wi-Fi Direct）兜底，避免误选成有线网卡。
+        """
+        def is_hot(a):
+            if any(ip.startswith("192.168.137.") for ip in (a.get("ipv4") or [])):
+                return True
+            desc = (a.get("description") or "") + (a.get("display_name") or "")
+            return "Wi-Fi Direct" in desc or "WiDirect" in desc
+
+        hot = next((a for a in self.adapters if is_hot(a)), None)
         self.capture_adapter = hot or self.uplink
         return self.capture_adapter or {}

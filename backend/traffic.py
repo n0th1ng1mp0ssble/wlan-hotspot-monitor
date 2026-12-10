@@ -435,3 +435,18 @@ def resolve_mac(ip: str) -> str:
     except Exception:
         pass
     return ""
+
+    def platform_stats(self, window: float = 300.0) -> list:
+        """全局平台分布：[{platform, bytes, packets}]，按流量倒序。"""
+        now = time.time()
+        agg = {}
+        with self.lock:
+            for (ip, host), f in self.flows.items():
+                if now - f.last > window:
+                    continue
+                key = f.platform or "未识别"
+                row = agg.setdefault(key, {"platform": key, "bytes": 0, "packets": 0})
+                row["bytes"] += f.bytes
+                row["packets"] += getattr(f, "packets", 0)
+        rows = sorted(agg.values(), key=lambda r: r["bytes"], reverse=True)
+        return rows
