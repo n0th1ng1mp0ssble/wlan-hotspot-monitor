@@ -226,9 +226,9 @@ class App:
         outer.columnconfigure(0, weight=1)
         frame = ttk.Frame(outer)
         frame.grid(row=0, column=0, sticky="nsew")
-        frame.columnconfigure(0, weight=4, minsize=430)
-        frame.columnconfigure(1, weight=3, minsize=300)
-        frame.columnconfigure(2, weight=5, minsize=400)
+        frame.columnconfigure(0, weight=5, minsize=520)
+        frame.columnconfigure(1, weight=2, minsize=280)
+        frame.columnconfigure(2, weight=4, minsize=400)
         frame.rowconfigure(0, weight=1)
 
         # ---------------- 左：设备 ----------------
@@ -253,12 +253,11 @@ class App:
         self.tv_dev = ttk.Treeview(left, columns=cols, show="headings", height=5,
                                    selectmode="browse")
         self._dev_widths = {}
-        for c, w, t in zip(cols, (96, 100, 104, 110, 84, 84, 88, 62),
+        for c, w, t in zip(cols, (84, 88, 92, 96, 70, 70, 74, 46),
                            ("IP", "设备", "MAC", "最近在干什么",
                             "↓下载", "↑上传", "累计", "限速")):
             self.tv_dev.heading(c, text=t, command=lambda cc=c: self._sort_by(cc))
-            # 全部固定宽度、最小 36，保证每列都能被拖动
-            self.tv_dev.column(c, width=w, minwidth=36, stretch=False,
+            self.tv_dev.column(c, width=w, minwidth=20, stretch=False,
                                anchor="w" if c in ("model", "what") else "center")
             self._dev_widths[c] = w
 
@@ -269,6 +268,8 @@ class App:
         hsb.pack(side="bottom", fill="x")
         self.tv_dev.pack(side="left", fill="both", expand=True)
         self.tv_dev.bind("<ButtonRelease-1>", self._remember_col_widths)
+        self.tv_dev.bind("<Button-3>", self._dev_context_menu)
+        self.tv_dev.bind("<Double-Button-1>", self._on_dev_double)
         self.tv_dev.bind("<<TreeviewSelect>>", self._on_device_select)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
@@ -375,10 +376,86 @@ class App:
             self.var_sort_desc.set(target in ("下载", "上传", "累计"))
         self.refresh_view()
 
+    # ------------------------------------------------------------------
+    # 列宽：右键菜单 + 双击表头调宽
+    # ------------------------------------------------------------------
+    _COL_LABELS = {"ip": "IP", "model": "设备", "mac": "MAC", "what": "最近在干什么",
+                   "down": "↓下载", "up": "↑上传", "total": "累计", "limit": "限速"}
+
+    def _set_col_width(self, col: str):
+        from tkinter import simpledialog
+        label = self._COL_LABELS.get(col, col)
+        cur = int(self.tv_dev.column(col, "width"))
+        val = simpledialog.askinteger(
+            "设置列宽", "「%s」列的宽度（像素）：" % label, initialvalue=cur,
+            minvalue=20, maxvalue=900, parent=self.root)
+        if not val:
+            return
+        self._dev_widths[col] = int(val)
+        self.tv_dev.column(col, width=int(val), minwidth=20)
+        self.log("[列宽] %s = %d px" % (label, val), "sys")
+
+    def _dev_context_menu(self, event):
+        """右键表头/表格：列出 8 列，点哪个调哪个。"""
+        region = self.tv_dev.identify_region(event.x, event.y)
+        col = self.tv_dev.identify_column(event.x)
+        idx = None
+        if col and col.startswith("#"):
+            try:
+                idx = int(col[1:]) - 1
+            except ValueError:
+                idx = None
+        m = tk.Menu(self.root, tearoff=0)
+        cols = list(self.tv_dev["columns"])
+        if idx is not None and 0 <= idx < len(cols):
+            c = cols[idx]
+            m.add_command(label="调整「%s」列宽…" % self._COL_LABELS.get(c, c),
+                          command=lambda cc=c: self._set_col_width(cc))
+            m.add_separator()
+        for c in cols:
+            m.add_command(
+                label="%s（当前 %dpx）" % (self._COL_LABELS.get(c, c),
+                                          int(self.tv_dev.column(c, "width"))),
+                command=lambda cc=c: self._set_col_width(cc))
+        m.add_separator()
+        m.add_command(label="自适应列宽（铺满）", command=self._fit_dev_widths)
+        m.add_command(label="恢复默认列宽", command=self._reset_dev_widths)
+        m.tk_popup(event.x_root, event.y_root)
+
+    def _reset_dev_widths(self):
+        default = {"ip": 92, "model": 96, "mac": 100, "what": 104,
+                   "down": 76, "up": 76, "total": 80, "limit": 52}
+        for c, w in default.items():
+            self._dev_widths[c] = w
+            self.tv_dev.column(c, width=w, minwidth=20)
+        self.log("[列宽] 已恢复默认", "sys")
+
+    def _on_dev_double(self, event):
+        """双击表头某列：直接弹出该列宽度设置。"""
+        if self.tv_dev.identify_region(event.x, event.y) != "heading":
+            return
+        col = self.tv_dev.identify_column(event.x)
+        if not col.startswith("#"):
+            return
+        try:
+            idx = int(col[1:]) - 1
+        except ValueError:
+            return
+        cols = list(self.tv_dev["columns"])
+        if 0 <= idx < len(cols):
+            self._set_col_width(cols[idx])
+
     def _remember_col_widths(self, event=None):
-        """记住用户拖动后的列宽（表头分隔线拖动会触发）。"""
+        """记住用户拖动后的列宽；只在表头区域松手时才记录。"""
         if getattr(self, "_dev_widths", None) is None:
             self._dev_widths = {}
+        if event is not None:
+            try:
+                region = self.tv_dev.identify_region(event.x, event.y)
+            except Exception:
+                region = ""
+            if region not in ("heading", "separator"):
+                return
         for c in self.tv_dev["columns"]:
             try:
                 self._dev_widths[c] = int(self.tv_dev.column(c, "width"))
@@ -386,14 +463,12 @@ class App:
                 pass
 
     def _apply_dev_widths(self):
-        """把记住的列宽重新套用（防止 Tk 把固定列压缩）。"""
+        """仅在显式调用时套用记住的列宽（不要在定时刷新里调用）。"""
         for c, w in (getattr(self, "_dev_widths", None) or {}).items():
             try:
-                cur = int(self.tv_dev.column(c, "width"))
+                self.tv_dev.column(c, width=w, minwidth=20)
             except Exception:
-                continue
-            if cur != w:
-                self.tv_dev.column(c, width=w)
+                pass
 
     def _fit_dev_widths(self):
         """按内容把列宽铺满可用宽度。"""
@@ -532,7 +607,7 @@ class App:
             self.tv_dev.selection_set(sel[0])
         if hasattr(self, "lbl_count"):
             self.lbl_count.configure(text="%d 台" % len(want))
-        self._apply_dev_widths()
+        # 不在这里套用列宽：每 1.5 秒覆盖一次会把用户正在拖动的过程覆盖掉
 
         # ---- 平台分布 ----
         self.tv_plat.delete(*self.tv_plat.get_children())
